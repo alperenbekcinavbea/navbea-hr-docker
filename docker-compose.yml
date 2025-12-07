@@ -1,0 +1,41 @@
+version: "3"
+
+services:
+  # Senin Frappe/ERPNext Uygulaman
+  frappe-app:
+    build: .
+    container_name: navbea-app
+    ports:
+      - "8000:8000"
+      - "9000:9000"
+    volumes:
+      - ./bench-data:/home/frappe/frappe-bench  # Verilerin kaybolmaması için
+    depends_on:
+      - db
+      - redis
+    tty: true
+    stdin_open: true
+
+  # Veritabanı
+  db:
+    image: mariadb:10.6
+    container_name: navbea-db
+    environment:
+      MYSQL_ROOT_PASSWORD: admin
+      MYSQL_DATABASE: frappe_db
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+    volumes:
+      - db-data:/var/lib/mysql
+
+  # Önbellek
+  redis:
+    image: redis:6.2-alpine
+    container_name: navbea-redis
+
+volumes:
+  db-data:
+  bench-data:
+
