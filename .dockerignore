@@ -1,0 +1,22 @@
+# Git klasörü
+.git
+.gitignore
+.gitattributes
+
+# IDE dosyaları
+.vscode
+.idea
+*.swp
+*.swo
+*~
+
+# Log dosyaları
+*.log
+
+# OS dosyaları
+.DS_Store
+Thumbs.db
+
+# Bench data (volume'da tutulacak)
+bench-data/
+

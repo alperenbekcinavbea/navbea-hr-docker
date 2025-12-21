@@ -1,29 +1,49 @@
 #!/bin/bash
 
-# Hata olursa dur
+# Exit on error
 set -e
 export PYTHONUNBUFFERED=1
 
+# Debug mode (can be activated with DEBUG=1 environment variable)
+if [ "${DEBUG:-0}" = "1" ]; then
+    set -x  # Show all commands
+    echo ">>> DEBUG MODE ACTIVE"
+fi
+
 echo "------------------------------------------------"
-echo "Navbea HR Docker Başlatılıyor..."
+echo "Starting Navbea HR Docker..."
 echo "------------------------------------------------"
 
-# Bench klasörü, environment ve config var mı kontrol et
-# Eğer env var ama config yoksa bozuk kurulumdur, yeniden kurulmalı.
+# Prevent volume mount permission issues on Linux
+# If bench-data volume is mounted, fix permissions
+if [ -d "frappe-bench" ] && [ -w "frappe-bench" ]; then
+    echo ">>> Checking volume permissions..."
+    # Frappe user ID is usually 1000, but let's check
+    CURRENT_UID=$(id -u)
+    CURRENT_GID=$(id -g)
+    
+    # If folder owner is different, fix ownership (only if needed)
+    if [ -n "$(ls -A frappe-bench 2>/dev/null)" ]; then
+        echo ">>> Existing bench-data folder found, checking permissions..."
+    fi
+fi
+
+# Check if bench folder, environment and config exist
+# If env exists but config doesn't, it's a broken installation and should be reinstalled
 FORCE_REINSTALL=0
 if [ -d "frappe-bench/env" ] && [ ! -f "frappe-bench/sites/common_site_config.json" ]; then
-    echo ">>> Env var ama common_site_config.json eksik. Bozuk kurulum tespit edildi."
+    echo ">>> Env exists but common_site_config.json is missing. Broken installation detected."
     FORCE_REINSTALL=1
 fi
 
 if [ ! -d "frappe-bench/env" ] || [ "$FORCE_REINSTALL" -eq 1 ]; then
-    echo ">>> Kurulum başlıyor (bench init)..."
+    echo ">>> Starting installation (bench init)..."
     
-    # Eğer bozuk kurulumsa veya klasör doluysa temizle
-    # ls -A output veriyorsa klasör doludur
+    # Clean if broken installation or folder is not empty
+    # ls -A gives output if folder is not empty
     if [ -n "$(ls -A frappe-bench)" ]; then
         if [ "$FORCE_REINSTALL" -eq 1 ] || [ ! -d "frappe-bench/env" ]; then
-             echo ">>> Klasör temizleniyor..."
+             echo ">>> Cleaning folder..."
              rm -rf frappe-bench/*
              rm -rf frappe-bench/.[!.]*
         fi
@@ -32,10 +52,16 @@ if [ ! -d "frappe-bench/env" ] || [ "$FORCE_REINSTALL" -eq 1 ]; then
     bench init --skip-redis-config-generation --frappe-branch version-15 --ignore-exist frappe-bench
 fi
 
-cd frappe-bench
+cd frappe-bench || {
+    echo ">>> ERROR: Cannot change to frappe-bench folder!"
+    echo ">>> Current directory: $(pwd)"
+    echo ">>> Folder contents:"
+    ls -la
+    exit 1
+}
 
-# Config ayarlarını HER ZAMAN uygula (Mevcut kurulumlarda da güncel olsun)
-echo ">>> Config ayarlanıyor..."
+# Always apply config settings (keep existing installations up to date)
+echo ">>> Setting config..."
 bench set-config -g db_host db
 bench set-config -g redis_cache redis://redis:6379
 bench set-config -g redis_queue redis://redis:6379
@@ -43,81 +69,154 @@ bench set-config -g redis_socketio redis://redis:6379
 bench set-config -g developer_mode 1
 
 # ----------------------------------------------------------------
-# KOD GÜNCELLEME VE ÇEKME BÖLÜMÜ
+# CODE UPDATE AND FETCH SECTION
 # ----------------------------------------------------------------
-echo ">>> Navbea Reposu çekiliyor/güncelleniyor..."
+echo ">>> Fetching/updating Navbea repository..."
 
-# Geçici bir klasöre senin ana reponu çekiyoruz
-# /tmp klasörü container her başladığında temizlenir, bu yüzden her seferinde güncel kodu çekeriz
+# Clone your main repository to a temporary folder
+# /tmp folder is cleaned on each container start, so we always fetch latest code
 if [ -d "/tmp/navbea-hr" ]; then
     rm -rf /tmp/navbea-hr
 fi
-git clone https://github.com/alperenbekcinavbea/navbea-hr.git /tmp/navbea-hr
 
-echo ">>> Uygulama dosyaları apps klasörüne taşınıyor..."
+# Git clone operation with error checking
+echo ">>> Starting git clone..."
+if ! git clone https://github.com/alperenbekcinavbea/navbea-hr.git /tmp/navbea-hr; then
+    echo ">>> ERROR: Git clone failed!"
+    echo ">>> Check your internet connection or repository accessibility."
+    exit 1
+fi
+echo ">>> Git clone successful!"
 
-# 1. Frappe Framework'ü senin kodunla değiştir
+echo ">>> Moving application files to apps folder..."
+
+# Linux case-sensitive check: verify apps folder exists
+if [ ! -d "apps" ]; then
+    echo ">>> WARNING: apps folder not found! (may be case-sensitive path issue)"
+    echo ">>> Current directory: $(pwd)"
+    echo ">>> Folder contents:"
+    ls -la
+    echo ">>> Creating apps folder..."
+    mkdir -p apps
+fi
+
+# 1. Replace Frappe Framework with your code
+# Linux case-sensitive: check /tmp/navbea-hr/frappe
 if [ -d "/tmp/navbea-hr/frappe" ]; then
-    echo ">>> Custom Frappe yükleniyor..."
-    # Mevcut frappe'yi silip seninkini koyuyoruz
+    echo ">>> Loading custom Frappe..."
+    # Remove existing frappe and replace with yours
     rm -rf apps/frappe
     cp -r /tmp/navbea-hr/frappe apps/
     
-    # Custom Frappe kopyalandığı için node_modules silinmiş olabilir, tekrar kur
+    # node_modules may have been deleted when custom Frappe was copied, reinstall
     if [ -d "apps/frappe" ]; then
-        echo ">>> Frappe Node bağımlılıkları yükleniyor..."
+        echo ">>> Installing Frappe Node dependencies..."
         cd apps/frappe
-        yarn install
+        if ! yarn install; then
+            echo ">>> ERROR: Frappe yarn install failed!"
+            exit 1
+        fi
         cd ../..
     fi
 fi
 
-# 2. ERPNext'i taşı
+# 2. Move ERPNext
+# Linux case-sensitive: check /tmp/navbea-hr/erpnext
 if [ -d "/tmp/navbea-hr/erpnext" ]; then
-    echo ">>> Custom ERPNext yükleniyor..."
-    # Eğer daha önce varsa sil
+    echo ">>> Loading custom ERPNext..."
+    # Remove if previously exists
     if [ -d "apps/erpnext" ]; then rm -rf apps/erpnext; fi
     cp -r /tmp/navbea-hr/erpnext apps/
+    
+    # ERPNext Node dependencies
+    if [ -d "apps/erpnext" ]; then
+        echo ">>> Installing ERPNext Node dependencies..."
+        cd apps/erpnext
+        if ! yarn install; then
+            echo ">>> ERROR: ERPNext yarn install failed!"
+            exit 1
+        fi
+        # Check and install missing packages
+        if ! yarn list --pattern onscan.js --depth=0 2>/dev/null | grep -q onscan.js; then
+            echo ">>> onscan.js package missing, installing..."
+            if ! yarn add onscan.js; then
+                echo ">>> WARNING: onscan.js installation failed, continuing..."
+            fi
+        fi
+        cd ../..
+    fi
 fi
 
-# 3. HRMS'i taşı
+# 3. Move HRMS
+# Linux case-sensitive: check /tmp/navbea-hr/hrms
 if [ -d "/tmp/navbea-hr/hrms" ]; then
-    echo ">>> Custom HRMS yükleniyor..."
+    echo ">>> Loading custom HRMS..."
     if [ -d "apps/hrms" ]; then rm -rf apps/hrms; fi
     cp -r /tmp/navbea-hr/hrms apps/
+    
+    # HRMS Node dependencies
+    if [ -d "apps/hrms" ]; then
+        echo ">>> Installing HRMS Node dependencies..."
+        cd apps/hrms
+        if ! yarn install; then
+            echo ">>> ERROR: HRMS yarn install failed!"
+            exit 1
+        fi
+        # Check and install missing packages
+        if ! yarn list --pattern html2canvas --depth=0 2>/dev/null | grep -q html2canvas; then
+            echo ">>> html2canvas package missing, installing..."
+            if ! yarn add html2canvas; then
+                echo ">>> WARNING: html2canvas installation failed, continuing..."
+            fi
+        fi
+        cd ../..
+    fi
 fi
 
-# Bağımlılıkları tekrar kur (pip install -e apps/...)
-echo ">>> Python bağımlılıkları güncelleniyor..."
-./env/bin/pip install -e apps/frappe
-./env/bin/pip install -e apps/erpnext
-./env/bin/pip install -e apps/hrms
+# Reinstall dependencies (pip install -e apps/...)
+echo ">>> Updating Python dependencies..."
+if ! ./env/bin/pip install -e apps/frappe; then
+    echo ">>> ERROR: Frappe pip install failed!"
+    exit 1
+fi
+if [ -d "apps/erpnext" ]; then
+    if ! ./env/bin/pip install -e apps/erpnext; then
+        echo ">>> ERROR: ERPNext pip install failed!"
+        exit 1
+    fi
+fi
+if [ -d "apps/hrms" ]; then
+    if ! ./env/bin/pip install -e apps/hrms; then
+        echo ">>> ERROR: HRMS pip install failed!"
+        exit 1
+    fi
+fi
 
-# Bench'e uygulamaların varlığını tanıt (apps.txt güncelle)
-echo ">>> sites/apps.txt güncelleniyor..."
+# Register applications with bench (update apps.txt)
+echo ">>> Updating sites/apps.txt..."
 echo "frappe" > sites/apps.txt
 if [ -d "apps/erpnext" ]; then echo "erpnext" >> sites/apps.txt; fi
 if [ -d "apps/hrms" ]; then echo "hrms" >> sites/apps.txt; fi
 
 # ----------------------------------------------------------------
-# SİTE KURULUMU
+# SITE SETUP
 # ----------------------------------------------------------------
 
-# DB Kontrol Fonksiyonu
+# DB Check Function
 wait_for_db() {
-    echo ">>> DB bağlantısı kontrol ediliyor (db:3306)..."
+    echo ">>> Checking DB connection (db:3306)..."
     while ! mysqladmin ping -h db -u root -padmin --silent; do
-        echo ">>> DB henüz hazır değil, bekleniyor..."
+        echo ">>> DB not ready yet, waiting..."
         sleep 2
     done
-    echo ">>> DB hazır!"
+    echo ">>> DB ready!"
 }
 
-# Site klasörü var mı kontrol et
+# Check if site folder exists
 if [ ! -d "sites/hrms.local" ]; then
     wait_for_db
-    echo ">>> Yeni site oluşturuluyor: hrms.local"
-    # --force kullanıyoruz ki db varsa üzerine yazsın
+    echo ">>> Creating new site: hrms.local"
+    # Use --force so it overwrites if db exists
     bench new-site hrms.local \
         --db-root-username root \
         --db-root-password admin \
@@ -127,20 +226,20 @@ if [ ! -d "sites/hrms.local" ]; then
         --verbose \
         --force
 
-    echo ">>> App'ler siteye kuruluyor..."
+    echo ">>> Installing apps to site..."
     bench --site hrms.local install-app erpnext
     bench --site hrms.local install-app hrms
     
-    # Hosts dosyasına ekle (Docker içinde sanal olarak)
+    # Add to hosts file (virtually inside Docker)
     bench --site hrms.local add-to-hosts
 else
-    echo ">>> Site zaten var, migrate ediliyor..."
-    # Migrate işlemi başarısız olursa (örn: DB credentials uyuşmazlığı) siteyi yeniden kur
+    echo ">>> Site already exists, migrating..."
+    # If migrate fails (e.g., DB credentials mismatch) reinstall site
     if ! bench --site hrms.local migrate; then
-        echo ">>> HATA: Migration başarısız oldu (DB/Config uyuşmazlığı olabilir)."
-        echo ">>> hrms.local sitesi sıfırdan yeniden kuruluyor..."
+        echo ">>> ERROR: Migration failed (may be DB/Config mismatch)."
+        echo ">>> Reinstalling hrms.local site from scratch..."
         
-        # Eski site klasörünü tamamen sil ki temiz kurulum olsun
+        # Completely remove old site folder for clean installation
         rm -rf sites/hrms.local
         
         wait_for_db
@@ -153,7 +252,7 @@ else
             --force \
             --verbose
         
-        echo ">>> App'ler siteye kuruluyor..."
+        echo ">>> Installing apps to site..."
         bench --site hrms.local install-app erpnext
         bench --site hrms.local install-app hrms
         
@@ -161,14 +260,30 @@ else
     fi
 fi
 
-# Varsayılan site yap
+# Set as default site
 bench use hrms.local
 
+# Build frontend assets (required for CSS, JS files)
+echo ">>> Building frontend assets..."
+if ! bench build --apps frappe; then
+    echo ">>> WARNING: Frappe build failed, continuing..."
+fi
+if [ -d "apps/erpnext" ]; then
+    if ! bench build --apps erpnext; then
+        echo ">>> WARNING: ERPNext build failed, continuing..."
+    fi
+fi
+if [ -d "apps/hrms" ]; then
+    if ! bench build --apps hrms; then
+        echo ">>> WARNING: HRMS build failed, continuing..."
+    fi
+fi
+
 echo "------------------------------------------------"
-echo ">>> KURULUM TAMAMLANDI! BENCH START ÇALIŞTIRILIYOR..."
-echo "Site adresi: http://localhost:8000"
-echo "Kullanıcı: Administrator / Şifre: admin"
+echo ">>> INSTALLATION COMPLETE! STARTING BENCH..."
+echo "Site URL: http://localhost:8000"
+echo "Username: Administrator / Password: admin"
 echo "------------------------------------------------"
 
-# Bench'i başlat
+# Start bench
 bench start

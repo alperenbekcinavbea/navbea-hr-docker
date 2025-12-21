@@ -1,22 +1,35 @@
 version: "3"
 
 services:
-  # Senin Frappe/ERPNext Uygulaman
+  # Your Frappe/ERPNext Application
   frappe-app:
-    build: .
+    build: 
+      context: .
     container_name: navbea-app
+    # Force platform for Linux compatibility (for ARM Macs)
+    platform: linux/amd64
     ports:
       - "8000:8000"
       - "9000:9000"
     volumes:
-      - ./bench-data:/home/frappe/frappe-bench  # Verilerin kaybolmaması için
+      # On Linux, volume mount can override node_modules
+      # So we mount node_modules as anonymous volumes
+      - ./bench-data:/home/frappe/frappe-bench  # To preserve data
+      # Protect node_modules from volume mount (critical on Linux)
+      - frappe-node-modules:/home/frappe/frappe-bench/apps/frappe/node_modules
+      - erpnext-node-modules:/home/frappe/frappe-bench/apps/erpnext/node_modules
+      - hrms-node-modules:/home/frappe/frappe-bench/apps/hrms/node_modules
+      # Also protect build outputs
+      - assets-volume:/home/frappe/frappe-bench/sites/assets
+    environment:
+      - DEBUG=${DEBUG:-0}  # Activate debug mode with DEBUG=1
     depends_on:
       - db
       - redis
     tty: true
     stdin_open: true
 
-  # Veritabanı
+  # Database
   db:
     image: mariadb:10.6
     container_name: navbea-db
@@ -30,7 +43,7 @@ services:
     volumes:
       - db-data:/var/lib/mysql
 
-  # Önbellek
+  # Cache
   redis:
     image: redis:6.2-alpine
     container_name: navbea-redis
@@ -38,4 +51,9 @@ services:
 volumes:
   db-data:
   bench-data:
+  # Anonymous volumes to protect node_modules on Linux
+  frappe-node-modules:
+  erpnext-node-modules:
+  hrms-node-modules:
+  assets-volume:
 
